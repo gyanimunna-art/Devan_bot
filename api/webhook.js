@@ -1,7 +1,7 @@
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = String(process.env.ADMIN_ID);
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const FIREBASE_URL = (process.env.FIREBASE_URL || '').replace(/\/$/, '');
+const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
+const ADMIN_ID = String(process.env.ADMIN_ID || '').trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const FIREBASE_URL = (process.env.FIREBASE_URL || '').trim().replace(/\/$/, '');
 
 function esc(str) {
   return String(str || '')
@@ -51,7 +51,74 @@ async function db(path, method = 'GET', data = null) {
   return res.json();
 }
 
-async function askGemini(question, products, qas) {
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function localFallbackReply(question, products, qas) {
+  const normQ = normalizeText(question);
+  const qaList = Object.values(qas || {}).filter(Boolean);
+
+  // 1. Saved Q&A exact ya smart word matching
+  const stopWords = new Set([
+    'kya', 'ye', 'yeh', 'hai', 'he', 'h', 'ho', 'hain', 'ka', 'ki', 'ke',
+    'me', 'mein', 'ko', 'se', 'to', 'toh', 'bhai', 'bro', 'sir', 'please',
+    'pls', 'plz', 'mujhe', 'muje', 'aap', 'ap', 'tum', 'is', 'the', 'a',
+  ]);
+
+  let bestQa = null;
+  let bestScore = 0;
+
+  for (const item of qaList) {
+    const savedNorm = normalizeText(item.q);
+    if (!savedNorm) continue;
+
+    if (normQ === savedNorm || normQ.includes(savedNorm) || savedNorm.includes(normQ)) {
+      return item.a;
+    }
+
+    const qWords = normQ.split(' ').filter((w) => w.length > 1 && !stopWords.has(w));
+    const sWords = savedNorm.split(' ').filter((w) => w.length > 1 && !stopWords.has(w));
+    if (qWords.length === 0 || sWords.length === 0) continue;
+
+    const matches = sWords.filter((w) => qWords.includes(w)).length;
+    const score = matches / Math.max(sWords.length, 1);
+
+    if (score >= 0.5 && score > bestScore) {
+      bestScore = score;
+      bestQa = item;
+    }
+  }
+
+  if (bestQa) return bestQa.a;
+
+  // 2. Normal greetings (Hello / Hi / Namaste)
+  const greetWords = ['hello', 'hi', 'hii', 'hiii', 'hey', 'hlw', 'helo', 'namaste', 'salam', 'hy'];
+  if (greetWords.includes(normQ) || normQ.split(' ').every((w) => greetWords.includes(w) || w === 'bhai' || w === 'bro' || w === 'sir')) {
+    return 'Hello bhai! Batayein main aapki kya help kar sakta hoon? Available apps aur price dekhne ke liye /start dabayein ya apna sawal yahin puchein.';
+  }
+
+  // 3. Price ya Apps ke baare me puchne par
+  if (/(price|rate|kitne|kitna|cost|app|apk|buy|kharid|list|package)/i.test(normQ)) {
+    const active = Object.values(products || {}).filter(Boolean);
+    if (active.length > 0) {
+      const list = active.map((p) => `• ${p.name} - ₹${p.price}`).join('\n');
+      return `Abhi ye apps available hain:\n\n${list}\n\nKharidne ke liye /start dabakar "Available Apps Dekhein" par click karein!`;
+    }
+  }
+
+  return 'Ji bhai, aap apna sawal thoda detail me batayein ya /start dabakar hamare available apps dekh sakte hain!';
+}
+
+async function callGemini(question, products, qas) {
+  if (!GEMINI_API_KEY) {
+    return { ok: false, error: 'GEMINI_API_KEY Vercel me set nahi hai.' };
+  }
+
   const activeProducts = Object.values(products || {})
     .filter(Boolean)
     .map((p) => `- ${p.name} | Price: ₹${p.price} | Details: ${p.desc}`)
@@ -66,9 +133,10 @@ async function askGemini(question, products, qas) {
 
 IMPORTANT RULES:
 1. Hamesha natural Hinglish (English letters me Hindi) me short, friendly aur clear reply do. Devanagari Hindi script use mat karo. Agar customer pure English ya Bangla me puche, to usi language me reply do.
-2. SMART INTENT MATCHING (Sabse Zaroori): Neeche "Saved Q&A" diye gaye hain. Pehle samjho ki customer asliyat me kya puchna chah raha hai. Chahe customer alag shabd, alag style, ya alag sentence use kare (jaise "app kaise milega", "bhai mujhe app kaise milega", "aap app kaise doge", "delivery kaise hogi" — ye sab ek hi sawal hain), agar uska matlab kisi Saved Q&A se match karta hai, to us Saved Q&A ka exact Fixed Answer hi natural Hinglish me seedha reply karo. Apni taraf se jhootha ya alag answer mat banao.
-3. Agar customer ka sawal kisi Saved Q&A se match nahi hota, to neeche diye "Available Apps" aur "Order Process" ke hisaab se sahi jawab do.
-4. Agar customer buy karna chahe, to bolo ki /start dabakar "Available Apps Dekhein" par click kare.
+2. Agar customer "Hello", "Hi", "Hey", "Bhai" jaisa greeting bheje, to friendly welcome reply do aur pucho ki unhe kis app ki jankari chahiye.
+3. SMART INTENT MATCHING (Sabse Zaroori): Neeche "Saved Q&A" diye gaye hain. Pehle samjho ki customer asliyat me kya puchna chah raha hai. Chahe customer alag shabd ya alag style use kare (jaise "kya ye real he", "real hai ya fake", "trust kaise karu" — ya "app kaise milega", "bhai mujhe app kaise doge"), agar uska matlab kisi Saved Q&A se match karta hai, to us Saved Q&A ka exact Fixed Answer hi reply karo. Apni taraf se alag answer mat banao.
+4. Agar customer ka sawal kisi Saved Q&A se match nahi hota, to neeche diye "Available Apps" aur "Order Process" ke hisaab se sahi jawab do.
+5. Agar customer buy karna chahe, to bolo ki /start dabakar "Available Apps Dekhein" par click kare.
 
 Saved Q&A (Priority #1):
 ${qaText}
@@ -80,19 +148,48 @@ Order Process: Customer app select karke UPI par payment karta hai, phir screens
 
 Customer ka message: "${question}"`;
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-    }),
-  });
-  const json = await res.json();
-  return (
-    json?.candidates?.[0]?.content?.parts?.[0]?.text ||
-    'Please /start dabakar available apps dekhein ya thodi der baad dobara puchein.'
-  );
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+  let lastError = 'Unknown Gemini error';
+
+  for (const model of models) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+        }),
+      });
+      const json = await res.json();
+
+      const replyText = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (replyText) {
+        return { ok: true, text: replyText.trim(), model };
+      }
+
+      const errMsg = json?.error?.message || JSON.stringify(json).slice(0, 200);
+      lastError = `${model}: ${errMsg}`;
+
+      // Agar API key hi galat hai to baaki models try karne ka fayda nahi
+      if (res.status === 400 || res.status === 403 || /API key/i.test(errMsg)) {
+        break;
+      }
+    } catch (e) {
+      lastError = `${model}: ${e.message}`;
+    }
+  }
+
+  return { ok: false, error: lastError };
+}
+
+async function getSmartReply(question, products, qas) {
+  const ai = await callGemini(question, products, qas);
+  if (ai.ok && ai.text) {
+    return ai.text;
+  }
+  console.error('Gemini Failed:', ai.error);
+  return localFallbackReply(question, products, qas);
 }
 
 const CANCEL_KB = {
@@ -165,6 +262,7 @@ async function sendAdminPanel() {
           { text: '📊 Sales Report', callback_data: 'adm_sales' },
           { text: '✏️ Welcome Msg', callback_data: 'adm_set_welcome' },
         ],
+        [{ text: '🧪 Test AI Connection', callback_data: 'adm_test_ai' }],
       ],
     },
   });
@@ -334,6 +432,35 @@ module.exports = async (req, res) => {
         if (data === 'adm_home' || data === 'adm_cancel') {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await sendAdminPanel();
+        } else if (data === 'adm_test_ai') {
+          const [products, qas] = await Promise.all([db('products'), db('qas')]);
+          const test = await callGemini('Hello', products, qas);
+          if (test.ok) {
+            await tg('sendMessage', {
+              chat_id: ADMIN_ID,
+              text:
+                `✅ <b>Gemini AI 100% Working Hai!</b>\n\n` +
+                `🤖 <b>Model:</b> <code>${esc(test.model)}</code>\n` +
+                `💬 <b>Test Reply:</b> ${esc(test.text)}`,
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [[{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }]],
+              },
+            });
+          } else {
+            await tg('sendMessage', {
+              chat_id: ADMIN_ID,
+              text:
+                `❌ <b>Gemini AI Error Mila Hai:</b>\n\n` +
+                `<code>${esc(test.error)}</code>\n\n` +
+                `👉 Vercel → Settings → Environment Variables me <b>GEMINI_API_KEY</b> check/update karke <b>Redeploy</b> karein.\n` +
+                `<i>(Tab tak smart backup system aapke saved Q&amp;A aur Hello ka jawab khud deta rahega.)</i>`,
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [[{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }]],
+              },
+            });
+          }
         } else if (data === 'adm_apps') {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await sendAdminAppsMenu();
@@ -631,7 +758,6 @@ module.exports = async (req, res) => {
         } else {
           await db(`orders/${orderId}`, 'PATCH', { status: 'approved_wait_code' });
 
-          // Usi message ke buttons badalkar "Send Code" dikhana
           await tg('editMessageReplyMarkup', {
             chat_id: ADMIN_ID,
             message_id: msgId,
@@ -694,7 +820,6 @@ module.exports = async (req, res) => {
             dateStr: getISTDateStr(),
           });
 
-          // Customer ko Admin ka username + Secret Code bhejna
           await tg('sendMessage', {
             chat_id: order.userId,
             text:
@@ -717,7 +842,6 @@ module.exports = async (req, res) => {
             reply_markup: { inline_keyboard: [] },
           });
 
-          // Admin ko bheja gaya Secret Code dikhana + Mark Delivered button
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
             text:
@@ -740,7 +864,7 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- MARK AS DELIVERED (STOP CODE REUSE) ---
+      // --- MARK AS DELIVERED ---
       if (isAdmin && data.startsWith('delivered_')) {
         const orderId = data.replace('delivered_', '');
         const order = await db(`orders/${orderId}`);
@@ -854,7 +978,6 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        // ANTI-SPAM LOCK: Ek pending request hone par dusri block karna
         const alreadyPending = pendingOrders.find((o) => String(o.userId) === chatId);
         if (alreadyPending) {
           await tg('sendMessage', {
@@ -1150,7 +1273,6 @@ module.exports = async (req, res) => {
 
       // --- CUSTOMER PAYMENT PROOF (SCREENSHOT + UTR) ---
       if (state && state.action === 'awaiting_payment') {
-        // Double-check anti-spam lock
         const pendingOrders = await getPendingOrders();
         const alreadyPending = pendingOrders.find((o) => String(o.userId) === chatId);
         if (alreadyPending) {
@@ -1205,7 +1327,6 @@ module.exports = async (req, res) => {
           const reqNo = (Number(prevCounter) || 0) + 1;
           await db('settings/reqCounter', 'PUT', reqNo);
 
-          // Duplicate UTR check
           const normUtr = utr.trim().toLowerCase();
           const existingArr = Object.values(allOrders || {}).filter(Boolean);
           const duplicateUtr = existingArr.some(
@@ -1243,7 +1364,6 @@ module.exports = async (req, res) => {
             parse_mode: 'HTML',
           });
 
-          // Admin ko Request Counter ke saath clean Notification bhejna
           const totalPending =
             existingArr.filter((o) => o.status === 'pending' || o.status === 'approved_wait_code')
               .length + 1;
@@ -1278,15 +1398,15 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- AI AUTO-REPLY FOR ALL CUSTOMER QUESTIONS ---
+      // --- AI AUTO-REPLY + SMART BACKUP ---
       if (text) {
         const aiEnabled = await db('settings/aiEnabled');
         if (aiEnabled === false) {
           return res.status(200).send('OK');
         }
         const [products, qas] = await Promise.all([db('products'), db('qas')]);
-        const aiReply = await askGemini(text, products, qas);
-        await tg('sendMessage', { chat_id: chatId, text: aiReply });
+        const reply = await getSmartReply(text, products, qas);
+        await tg('sendMessage', { chat_id: chatId, text: reply });
       }
     }
   } catch (err) {
