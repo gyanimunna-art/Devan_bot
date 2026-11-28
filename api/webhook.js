@@ -32,6 +32,16 @@ function generateSecretCode() {
   return code;
 }
 
+async function fetchWithTimeout(url, options = {}, ms = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function tg(method, body) {
   const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
     method: 'POST',
@@ -48,7 +58,12 @@ async function db(path, method = 'GET', data = null) {
     opts.body = JSON.stringify(data);
   }
   const res = await fetch(`${FIREBASE_URL}/${path}.json`, opts);
-  return res.json();
+  const json = await res.json();
+  if (json && typeof json === 'object' && json.error) {
+    console.error('Firebase Error:', json.error);
+    return null;
+  }
+  return json;
 }
 
 function normalizeText(str) {
@@ -63,7 +78,6 @@ function localFallbackReply(question, products, qas) {
   const normQ = normalizeText(question);
   const qaList = Object.values(qas || {}).filter(Boolean);
 
-  // 1. Saved Q&A exact ya smart word matching
   const stopWords = new Set([
     'kya', 'ye', 'yeh', 'hai', 'he', 'h', 'ho', 'hain', 'ka', 'ki', 'ke',
     'me', 'mein', 'ko', 'se', 'to', 'toh', 'bhai', 'bro', 'sir', 'please',
@@ -96,13 +110,14 @@ function localFallbackReply(question, products, qas) {
 
   if (bestQa) return bestQa.a;
 
-  // 2. Normal greetings (Hello / Hi / Namaste)
   const greetWords = ['hello', 'hi', 'hii', 'hiii', 'hey', 'hlw', 'helo', 'namaste', 'salam', 'hy'];
-  if (greetWords.includes(normQ) || normQ.split(' ').every((w) => greetWords.includes(w) || w === 'bhai' || w === 'bro' || w === 'sir')) {
+  if (
+    greetWords.includes(normQ) ||
+    normQ.split(' ').every((w) => greetWords.includes(w) || w === 'bhai' || w === 'bro' || w === 'sir')
+  ) {
     return 'Hello bhai! Batayein main aapki kya help kar sakta hoon? Available apps aur price dekhne ke liye /start dabayein ya apna sawal yahin puchein.';
   }
 
-  // 3. Price ya Apps ke baare me puchne par
   if (/(price|rate|kitne|kitna|cost|app|apk|buy|kharid|list|package)/i.test(normQ)) {
     const active = Object.values(products || {}).filter(Boolean);
     if (active.length > 0) {
@@ -148,19 +163,26 @@ Order Process: Customer app select karke UPI par payment karta hai, phir screens
 
 Customer ka message: "${question}"`;
 
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+  const models = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'];
   let lastError = 'Unknown Gemini error';
+  const startTime = Date.now();
 
   for (const model of models) {
+    if (Date.now() - startTime > 7000) break;
+
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-        }),
-      });
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+          }),
+        },
+        4000
+      );
       const json = await res.json();
 
       const replyText = json?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -171,12 +193,11 @@ Customer ka message: "${question}"`;
       const errMsg = json?.error?.message || JSON.stringify(json).slice(0, 200);
       lastError = `${model}: ${errMsg}`;
 
-      // Agar API key hi galat hai to baaki models try karne ka fayda nahi
       if (res.status === 400 || res.status === 403 || /API key/i.test(errMsg)) {
         break;
       }
     } catch (e) {
-      lastError = `${model}: ${e.message}`;
+      lastError = `${model}: ${e.name === 'AbortError' ? 'Timeout (Slow server)' : e.message}`;
     }
   }
 
@@ -270,7 +291,7 @@ async function sendAdminPanel() {
 
 async function sendAdminAppsMenu() {
   const products = (await db('products')) || {};
-  const list = Object.entries(products).filter(([, p]) => p);
+  const list = Object.entries(products).filter(([, p]) => p && p.name);
 
   const keyboard = list.map(([id, p]) => [
     { text: `📱 ${shortText(p.name, 20)} - ₹${p.price}`, callback_data: `adm_app_${id}` },
@@ -293,7 +314,7 @@ async function sendAdminAppsMenu() {
 
 async function sendAdminQasMenu() {
   const qas = (await db('qas')) || {};
-  const count = Object.values(qas).filter(Boolean).length;
+  const count = Object.values(qas).filter((q) => q && q.q).length;
 
   await tg('sendMessage', {
     chat_id: ADMIN_ID,
@@ -314,7 +335,7 @@ async function sendAdminQasMenu() {
 
 async function sendAllQasList() {
   const qas = (await db('qas')) || {};
-  const list = Object.entries(qas).filter(([, q]) => q);
+  const list = Object.entries(qas).filter(([, q]) => q && q.q);
 
   if (list.length === 0) {
     await tg('sendMessage', {
@@ -924,7 +945,7 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        const available = Object.entries(products || {}).filter(([, p]) => p);
+        const available = Object.entries(products || {}).filter(([, p]) => p && p.name);
         if (available.length === 0) {
           await tg('sendMessage', {
             chat_id: chatId,
@@ -1112,7 +1133,7 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: `✅ Welcome message update ho gaya!`,
+            text: '✅ Welcome message update ho gaya!',
             reply_markup: {
               inline_keyboard: [[{ text: '⚙️ Back to Admin Panel', callback_data: 'adm_home' }]],
             },
