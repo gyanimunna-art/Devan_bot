@@ -91,6 +91,92 @@ async function db(path, method = 'GET', data = null) {
   return json;
 }
 
+async function registerUser(chatId) {
+  if (!chatId || String(chatId) === ADMIN_ID) return;
+  try {
+    await db(`users/${chatId}`, 'PUT', true);
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function getAllBroadcastUserIds() {
+  const [users, orders] = await Promise.all([db('users'), db('orders')]);
+  const idSet = new Set();
+
+  if (users && typeof users === 'object') {
+    for (const uid of Object.keys(users)) {
+      if (uid && uid !== ADMIN_ID) idSet.add(String(uid));
+    }
+  }
+
+  if (orders && typeof orders === 'object') {
+    for (const o of Object.values(orders)) {
+      if (o && o.userId && String(o.userId) !== ADMIN_ID) {
+        idSet.add(String(o.userId));
+      }
+    }
+  }
+
+  return Array.from(idSet);
+}
+
+async function runBroadcast(bcText, linkLabel = '', linkUrl = '') {
+  const userIds = await getAllBroadcastUserIds();
+  if (userIds.length === 0) {
+    await tg('sendMessage', {
+      chat_id: ADMIN_ID,
+      text: '⚠️ Abhi koi bhi user bot me saved nahi hai. Jaise hi users /start karenge, unhe broadcast milne lagega.',
+      reply_markup: {
+        inline_keyboard: [[{ text: '⚙️ Back to Admin Panel', callback_data: 'adm_home' }]],
+      },
+    });
+    return;
+  }
+
+  const finalMessage = linkUrl ? `${bcText}\n\n🔗 ${linkUrl}` : bcText;
+  const replyMarkup = linkUrl
+    ? { inline_keyboard: [[{ text: `🔗 ${linkLabel || 'Open Link'}`, url: linkUrl }]] }
+    : undefined;
+
+  let sent = 0;
+  let failed = 0;
+  const chunkSize = 20;
+
+  for (let i = 0; i < userIds.length; i += chunkSize) {
+    const chunk = userIds.slice(i, i + chunkSize);
+    const results = await Promise.all(
+      chunk.map(async (uid) => {
+        try {
+          const payload = { chat_id: uid, text: finalMessage };
+          if (replyMarkup) payload.reply_markup = replyMarkup;
+          const r = await tg('sendMessage', payload);
+          return r && r.ok;
+        } catch (e) {
+          return false;
+        }
+      })
+    );
+    for (const ok of results) {
+      if (ok) sent++;
+      else failed++;
+    }
+  }
+
+  await tg('sendMessage', {
+    chat_id: ADMIN_ID,
+    text:
+      `📢 <b>Broadcast Complete!</b>\n\n` +
+      `👥 <b>Total Users:</b> ${userIds.length}\n` +
+      `✅ <b>Sent:</b> ${sent}\n` +
+      `❌ <b>Failed / Blocked:</b> ${failed}`,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [[{ text: '⚙️ Back to Admin Panel', callback_data: 'adm_home' }]],
+    },
+  });
+}
+
 function normalizeText(str) {
   return String(str || '')
     .toLowerCase()
@@ -137,26 +223,26 @@ function localFallbackReply(question, products, qas) {
     greetWords.includes(normQ) ||
     normQ.split(' ').every((w) => greetWords.includes(w) || w === 'bhai' || w === 'bro' || w === 'sir')
   ) {
-    return 'Hello bhai! Welcome to our store. Batayein aapko kis app ke baare me janna hai? Neeche button dabakar saare apps aur price dekh sakte ho!';
+    return 'Hello bhai! Hamare store me aapka swagat hai. Sabhi apps aur price dekhkar seedha buy kar sakte ho.';
   }
 
   const active = Object.values(products || {}).filter((p) => p && p.name);
   if (/(price|rate|kitne|kitna|cost|app|apk|buy|kharid|list|package|lena|chahiye)/i.test(normQ)) {
     if (active.length > 0) {
       const list = active.map((p) => `• ${p.name} — ₹${p.price}\n  (${p.desc})`).join('\n\n');
-      return `Bhai abhi ye apps available hain:\n\n${list}\n\nKharidne ke liye neeche "Buy Now / Apps Dekhein" button par click karo!`;
+      return `Bhai abhi ye apps available hain:\n\n${list}`;
     }
   }
 
   if (/(kaise|delivery|milega|setup|install|payment|pay|upi)/i.test(normQ)) {
-    return 'Process ekdam simple aur fast hai bhai: Neeche se apna app select karo, UPI par pay karke screenshot + 12-digit UTR bhejo. Payment verify hote hi aapko turant Secret Code aur Admin ka username mil jayega, jahan aapko app + full setup mil jayega!';
+    return 'Process ekdam simple hai bhai: Available Apps me apna app select karo, UPI par pay karke screenshot + 12-digit UTR bhejo. Verify hote hi turant Secret Code aur Admin username mil jayega, jahan aapko app + full setup mil jayega.';
   }
 
   if (/(real|fake|trust|scam|proof|work|kaam)/i.test(normQ)) {
-    return '100% genuine aur working setup milta hai bhai! Payment verify hote hi aapko direct Admin se app aur full video setup guide milti hai. Koi bhi aur doubt ho to beshak pucho.';
+    return '100% genuine aur working setup milta hai bhai! Payment verify hote hi direct Admin se aapko app aur full video setup guide milti hai.';
   }
 
-  return 'Ji bhai, aap apna doubt thoda aur clear likhkar pucho main zaroor madad karunga — ya neeche button dabakar hamare sabhi available apps aur price check kar sakte ho!';
+  return 'Ji bhai, aapko jo bhi app chahiye wo hamare store me instant setup ke saath available hai.';
 }
 
 async function callGemini(question, products, qas) {
@@ -177,17 +263,17 @@ async function callGemini(question, products, qas) {
   const prompt = `Tum ek digital Android App / APK aur Setup selling store ke PRO, friendly aur smart salesman ho.
 
 TUMHARA KAAM AUR STYLE:
-1. Hamesha natural, confident aur friendly Hinglish (English letters me Hindi) me jawab do (jaise ek real Indian seller customer se "bhai" bolkar baat karta hai). Devanagari Hindi script use mat karo. Agar customer pure English ya Bangla me puche to usi language me jawab do.
-2. POWERFUL PRODUCT SALESMAN BANO: Sirf saved Q&A tak mat ruko! Customer koi bhi general sawal puche — jaise "hello", "kya hai ye app", "kaise kaam karta hai", "price kitna hai", "mobile me chalega kya", "setup kaise hoga", "bharosa kaise karu", "discount milega kya", "buy kaise karu" — sabka smart, convincing aur helpful jawab khud do (2 se 4 chhoti lines me).
-3. SAVED Q&A PRIORITY: Neeche "Saved Q&A" diye hain. Agar customer ka matlab (intent) kisi Saved Q&A se milta hai — chahe usne bilkul alag shabdon me pucha ho — to us Saved Q&A ki jankari zaroor use karo aur usi ke hisaab se jawab do.
-4. Kabhi bhi boring ya robotic reply mat do. Jawab dene ke baad customer ko softly motivate karo ki wo neeche diye "Buy Now / Apps Dekhein" button par click karke apna order place kar sakta hai.
+1. Hamesha natural, confident aur friendly Hinglish (English letters me Hindi) me short aur clear jawab do (2 se 3 lines me). Devanagari Hindi script use mat karo. Agar customer pure English ya Bangla me puche to usi language me jawab do.
+2. POWERFUL PRODUCT SALESMAN BANO: Customer koi bhi general sawal puche — jaise "hello", "kya hai ye app", "kaise kaam karta hai", "price kitna hai", "mobile me chalega kya", "setup kaise hoga", "bharosa kaise karu", "discount milega kya", "buy kaise karu" — sabka smart, convincing aur helpful jawab khud do.
+3. SAVED Q&A PRIORITY: Neeche "Saved Q&A" diye hain. Agar customer ka matlab (intent) kisi Saved Q&A se milta hai — chahe usne alag shabdon me pucha ho — to us Saved Q&A ka answer zaroor use karo.
+4. Jawab ke end me customer se dobara "aur koi doubt pucho" jaisa mat bolo — seedha usko buy karne ke liye guide karo.
 
 HAMARE AVAILABLE APPS / PRODUCTS:
 ${activeProducts}
 
 BUYING & DELIVERY PROCESS:
-- Customer neeche button se app select karta hai -> QR ya direct "Pay Now" UPI button se payment karta hai -> Payment Screenshot + 12-digit UTR number bhejta hai.
-- Admin verify karke approve karta hai -> Customer ko turant ek Secret Code aur Admin ka Telegram username milta hai -> Wo code Admin ko bhejne par app + full setup video turant mil jata hai.
+- Customer /start dabakar "Available Apps Dekhein" se app select karta hai -> QR ya Pay Now UPI button se payment karta hai -> Screenshot + 12-digit UTR bhejta hai.
+- Admin approve karte hi customer ko Secret Code + Admin ka Telegram username milta hai -> Code DM karte hi app + setup video turant mil jata hai.
 
 ADMIN KE SAVED Q&A (Priority #1):
 ${qaText}
@@ -294,6 +380,7 @@ async function sendAdminPanel() {
     reply_markup: {
       inline_keyboard: [
         [{ text: `⏳ Pending Requests (${pendingCount})`, callback_data: 'adm_pending' }],
+        [{ text: '📢 Broadcast Message', callback_data: 'adm_broadcast' }],
         [
           { text: `📱 Apps & Price (${prodCount})`, callback_data: 'adm_apps' },
           { text: `🧠 AI Q&A (${qaCount})`, callback_data: 'adm_qas' },
@@ -551,6 +638,10 @@ module.exports = async (req, res) => {
       const data = cb.data;
       const isAdmin = chatId === ADMIN_ID;
 
+      if (!isAdmin) {
+        await registerUser(chatId);
+      }
+
       // --- DIRECT APPROVE (NO SEND CODE STEP, AUTO-DELETE MESSAGE) ---
       if (isAdmin && data.startsWith('approve_')) {
         const orderId = data.replace('approve_', '');
@@ -588,7 +679,6 @@ module.exports = async (req, res) => {
           dateStr: getISTDateStr(),
         });
 
-        // Customer ko direct Secret Code + Admin Username bhejna
         await tg('sendMessage', {
           chat_id: order.userId,
           text:
@@ -601,12 +691,10 @@ module.exports = async (req, res) => {
           reply_markup: {
             inline_keyboard: [
               [{ text: `💬 @${cleanUser} ko Code Bhejein`, url: `https://t.me/${cleanUser}` }],
-              [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
             ],
           },
         });
 
-        // Admin ki screen se request message delete + clean toast (koi extra popup message nahi)
         await safeDelete(ADMIN_ID, msgId);
         await tg('answerCallbackQuery', {
           callback_query_id: cb.id,
@@ -631,7 +719,6 @@ module.exports = async (req, res) => {
             reply_markup: {
               inline_keyboard: [
                 [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
-                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
               ],
             },
           });
@@ -652,6 +739,28 @@ module.exports = async (req, res) => {
         if (data === 'adm_home' || data === 'adm_cancel') {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await sendAdminPanel();
+        } else if (data === 'adm_broadcast') {
+          const allIds = await getAllBroadcastUserIds();
+          await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_bc_text' });
+          await tg('sendMessage', {
+            chat_id: ADMIN_ID,
+            text:
+              `📢 <b>Broadcast Message (Step 1/2)</b>\n\n` +
+              `👥 <b>Total Saved Users:</b> ${allIds.length}\n\n` +
+              `Jo message aap sabhi users ko bhejna chahte hain, wo <b>Text</b> likhkar bhejein:`,
+            parse_mode: 'HTML',
+            reply_markup: CANCEL_KB,
+          });
+        } else if (data === 'adm_bc_send_nolink') {
+          const st = await db(`states/${ADMIN_ID}`);
+          if (!st || st.action !== 'adm_bc_link' || !st.bcText) {
+            await tg('sendMessage', { chat_id: ADMIN_ID, text: 'Broadcast session expire ho gaya. Dubara try karein.' });
+            await sendAdminPanel();
+          } else {
+            await db(`states/${ADMIN_ID}`, 'DELETE');
+            await tg('sendMessage', { chat_id: ADMIN_ID, text: '⏳ Broadcast bheja ja raha hai...' });
+            await runBroadcast(st.bcText, '', '');
+          }
         } else if (data === 'adm_test_ai') {
           const [products, qas] = await Promise.all([db('products'), db('qas')]);
           const test = await callGemini('Hello bhai apps kaise milenge?', products, qas);
@@ -964,20 +1073,20 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- CUSTOMER: ANY DOUBT BUTTON ---
+      // --- CUSTOMER: ANY DOUBT BUTTON (Sirf /start ke neeche se trigger hota hai) ---
       if (data === 'any_doubt') {
         await db(`states/${chatId}`, 'DELETE');
         await tg('sendMessage', {
           chat_id: chatId,
           text:
             `💬 <b>Pucho bhai kya janna hai?</b>\n\n` +
-            `App, price, setup ya payment se juda koi bhi sawal seedha neeche likhkar bhejo — main turant reply karunga 👇`,
+            `Apna sawal neeche likhkar bhejo — main turant reply karunga 👇`,
           parse_mode: 'HTML',
         });
         return res.status(200).send('OK');
       }
 
-      // --- CUSTOMER BUTTONS ---
+      // --- CUSTOMER BUTTONS (NO ANY DOUBT BUTTON HERE) ---
       if (data === 'list_products') {
         const [products, storeOpen] = await Promise.all([
           db('products'),
@@ -988,9 +1097,6 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text: '🔴 Store abhi temporarily close hai. Please thodi der baad try karein!',
-            reply_markup: {
-              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
-            },
           });
           return res.status(200).send('OK');
         }
@@ -1000,20 +1106,16 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text: 'Abhi koi app listed nahi hai. Please thodi der baad check karein.',
-            reply_markup: {
-              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
-            },
           });
         } else {
           const buttons = available.map(([id, p]) => [
             { text: `📱 ${p.name} — ₹${p.price}`, callback_data: `view_${id}` },
           ]);
-          buttons.push([{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]);
           await tg('sendMessage', {
             chat_id: chatId,
             text:
               `✨ <b>Available Apps &amp; Setup Packages</b>\n\n` +
-              `Neeche kisi bhi app par tap karke uski details dekhein ya buy karein 👇`,
+              `Neeche kisi bhi app par tap karke details dekhein aur turant buy karein 👇`,
             parse_mode: 'HTML',
             reply_markup: { inline_keyboard: buttons },
           });
@@ -1035,7 +1137,6 @@ module.exports = async (req, res) => {
             reply_markup: {
               inline_keyboard: [
                 [{ text: `⚡ Buy Now — ₹${p.price}`, callback_data: `buy_${id}` }],
-                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
                 [{ text: '🔙 Back to All Apps', callback_data: 'list_products' }],
               ],
             },
@@ -1066,9 +1167,6 @@ module.exports = async (req, res) => {
               `⏳ <b>Aapki Request (#${esc(alreadyPending.reqNo)}) pehle se pending hai!</b>\n\n` +
               `Admin verify kar rahe hain. Jab tak ye request approve ya reject nahi hoti, nayi request nahi bhej sakte.`,
             parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
-            },
           });
           return res.status(200).send('OK');
         }
@@ -1107,7 +1205,6 @@ module.exports = async (req, res) => {
             reply_markup: {
               inline_keyboard: [
                 [{ text: `⚡ Pay Now (₹${p.price}) — UPI Apps`, url: payPageUrl }],
-                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
                 [{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }],
               ],
             },
@@ -1117,11 +1214,10 @@ module.exports = async (req, res) => {
         await db(`states/${chatId}`, 'DELETE');
         await tg('sendMessage', {
           chat_id: chatId,
-          text: 'Payment cancel ho gaya hai. Dubara dekhne ke liye neeche click karein:',
+          text: 'Payment cancel ho gaya hai. Dubara buy karne ke liye neeche click karein:',
           reply_markup: {
             inline_keyboard: [
               [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
-              [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
             ],
           },
         });
@@ -1139,6 +1235,10 @@ module.exports = async (req, res) => {
       const fullName = [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ') || 'Customer';
       const userName = msg.from.username ? `@${msg.from.username}` : 'No Username';
 
+      if (!isAdmin) {
+        await registerUser(chatId);
+      }
+
       // --- /admin command ---
       if (isAdmin && text === '/admin') {
         await db(`states/${ADMIN_ID}`, 'DELETE');
@@ -1146,14 +1246,14 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- /start command ---
+      // --- /start command (EK HI JAGAH "ANY DOUBT?" BUTTON) ---
       if (text === '/start') {
         await db(`states/${chatId}`, 'DELETE');
         const customWelcome = await db('settings/welcomeMsg');
         const welcomeText =
           customWelcome ||
           `👋 <b>Hello ${esc(msg.from.first_name || 'Bhai')}! Store me aapka swagat hai.</b>\n\n` +
-          `Neeche button dabakar hamare sabhi <b>Apps &amp; Setup</b> dekhein, ya koi bhi sawal puchne ke liye <b>Any Doubt</b> par click karein 👇`;
+          `Neeche button dabakar hamare sabhi <b>Apps &amp; Setup</b> dekhein aur turant buy karein 👇`;
 
         const startButtons = [
           [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
@@ -1184,7 +1284,61 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        if (state.action === 'adm_set_upi') {
+        if (state.action === 'adm_bc_text') {
+          await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_bc_link', bcText: text });
+          await tg('sendMessage', {
+            chat_id: ADMIN_ID,
+            text:
+              `🔗 <b>Broadcast Link (Step 2/2 — Optional)</b>\n\n` +
+              `Agar is message ke neeche koi <b>Link</b> bhejna hai to link send karein:\n` +
+              `• Seedha link: <code>https://t.me/yourchannel</code>\n` +
+              `• Ya button naam ke saath: <code>Join Channel | https://t.me/yourchannel</code>\n\n` +
+              `Agar link nahi dena hai to neeche <b>Skip Link</b> dabayein:`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '⏭️ Skip Link (Sirf Text Bhejein)', callback_data: 'adm_bc_send_nolink' }],
+                [{ text: '❌ Cancel', callback_data: 'adm_cancel' }],
+              ],
+            },
+          });
+        } else if (state.action === 'adm_bc_link') {
+          let label = 'Open Link';
+          let rawUrl = text;
+
+          if (text.includes('|')) {
+            const parts = text.split('|').map((s) => s.trim());
+            if (parts.length >= 2 && parts[1]) {
+              label = parts[0] || 'Open Link';
+              rawUrl = parts[1];
+            }
+          }
+
+          if (!/^https?:\/\//i.test(rawUrl)) {
+            if (/^(t\.me\/|www\.)/i.test(rawUrl) || /\.[a-z]{2,}/i.test(rawUrl)) {
+              rawUrl = 'https://' + rawUrl;
+            }
+          }
+
+          if (!/^https?:\/\/\S+\.\S+/i.test(rawUrl)) {
+            await tg('sendMessage', {
+              chat_id: ADMIN_ID,
+              text: '⚠️ Ye valid link nahi lag raha. Sahi link bhejein (jaise <code>https://t.me/yourchannel</code>) ya neeche <b>Skip Link</b> dabayein:',
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '⏭️ Skip Link (Sirf Text Bhejein)', callback_data: 'adm_bc_send_nolink' }],
+                  [{ text: '❌ Cancel', callback_data: 'adm_cancel' }],
+                ],
+              },
+            });
+            return res.status(200).send('OK');
+          }
+
+          await db(`states/${ADMIN_ID}`, 'DELETE');
+          await tg('sendMessage', { chat_id: ADMIN_ID, text: '⏳ Broadcast link ke saath bheja ja raha hai...' });
+          await runBroadcast(state.bcText, label, rawUrl);
+        } else if (state.action === 'adm_set_upi') {
           await db('settings/upi', 'PUT', text);
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await tg('sendMessage', {
@@ -1393,7 +1547,6 @@ module.exports = async (req, res) => {
           }
         }
 
-        // Wrong UTR (< 12 digits ya galat format)
         if (badUtrAttempt && !utr) {
           if (gotNewPhoto) {
             await db(`states/${chatId}`, 'PATCH', { photoId });
@@ -1408,7 +1561,6 @@ module.exports = async (req, res) => {
             parse_mode: 'HTML',
             reply_markup: {
               inline_keyboard: [
-                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
                 [{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }],
               ],
             },
@@ -1416,7 +1568,6 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        // Photo mila, 12-digit UTR baki hai
         if (photoId && !utr) {
           await db(`states/${chatId}`, 'PATCH', { photoId });
           await tg('sendMessage', {
@@ -1432,7 +1583,6 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        // Valid 12-digit UTR mila, Screenshot baki hai
         if (!photoId && utr) {
           await db(`states/${chatId}`, 'PATCH', { utr });
           await tg('sendMessage', {
@@ -1448,7 +1598,6 @@ module.exports = async (req, res) => {
           return res.status(200).send('OK');
         }
 
-        // Screenshot + Valid 12-digit UTR dono mil gaye -> Submit!
         if (photoId && utr) {
           const [p, prevCounter, allOrders] = await Promise.all([
             db(`products/${state.productId}`),
@@ -1492,12 +1641,8 @@ module.exports = async (req, res) => {
               `✅ <b>Request #${reqNo} Submit Ho Gayi Hai!</b>\n\n` +
               `Admin aapka payment verify kar rahe hain. Approve hote hi aapko turant yahin par <b>Secret Code</b> aur <b>Admin Username</b> mil jayega.`,
             parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
-            },
           });
 
-          // Admin ko seedha photo + details + Approve/Reject card bhejna (taaki 1 tap me approve hoke delete ho jaye)
           await sendOrderReviewToAdmin(orderData);
           return res.status(200).send('OK');
         }
@@ -1510,7 +1655,7 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- POWERFUL AI AUTO-REPLY + BUY & DOUBT BUTTONS AFTER EVERY REPLY ---
+      // --- AI AUTO-REPLY + DIRECT BUY GUIDE (NO REPEAT DOUBT BUTTON) ---
       if (text) {
         const aiEnabled = await db('settings/aiEnabled');
         if (aiEnabled === false) {
@@ -1518,13 +1663,16 @@ module.exports = async (req, res) => {
         }
         const [products, qas] = await Promise.all([db('products'), db('qas')]);
         const reply = await getSmartReply(text, products, qas);
+        const fullReply =
+          `${reply}\n\n` +
+          `👉 Buy karne ke liye neeche button par click karein ya /start dabakar "Available Apps Dekhein" me jayein.`;
+
         await tg('sendMessage', {
           chat_id: chatId,
-          text: reply,
+          text: fullReply,
           reply_markup: {
             inline_keyboard: [
-              [{ text: '🛒 Buy Now / Apps Dekhein', callback_data: 'list_products' }],
-              [{ text: '💬 Aur Koi Doubt Hai?', callback_data: 'any_doubt' }],
+              [{ text: '🛒 Buy Now / Available Apps Dekhein', callback_data: 'list_products' }],
             ],
           },
         });
