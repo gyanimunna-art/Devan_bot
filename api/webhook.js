@@ -7,7 +7,8 @@ function esc(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function shortText(str, max = 26) {
@@ -32,6 +33,15 @@ function generateSecretCode() {
   return code;
 }
 
+function extract12DigitUTR(str) {
+  const text = String(str || '').trim();
+  if (!text) return '';
+  const noSpace = text.replace(/\s+/g, '');
+  if (/^\d{12}$/.test(noSpace)) return noSpace;
+  const match = text.match(/(?<!\d)\d{12}(?!\d)/);
+  return match ? match[0] : '';
+}
+
 async function fetchWithTimeout(url, options = {}, ms = 4500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
@@ -49,6 +59,21 @@ async function tg(method, body) {
     body: JSON.stringify(body),
   });
   return res.json();
+}
+
+async function safeDelete(chatId, msgId) {
+  try {
+    const r = await tg('deleteMessage', { chat_id: chatId, message_id: msgId });
+    if (!r || !r.ok) {
+      await tg('editMessageReplyMarkup', {
+        chat_id: chatId,
+        message_id: msgId,
+        reply_markup: { inline_keyboard: [] },
+      });
+    }
+  } catch (e) {
+    // ignore
+  }
 }
 
 async function db(path, method = 'GET', data = null) {
@@ -76,7 +101,7 @@ function normalizeText(str) {
 
 function localFallbackReply(question, products, qas) {
   const normQ = normalizeText(question);
-  const qaList = Object.values(qas || {}).filter(Boolean);
+  const qaList = Object.values(qas || {}).filter((q) => q && q.q);
 
   const stopWords = new Set([
     'kya', 'ye', 'yeh', 'hai', 'he', 'h', 'ho', 'hain', 'ka', 'ki', 'ke',
@@ -90,19 +115,16 @@ function localFallbackReply(question, products, qas) {
   for (const item of qaList) {
     const savedNorm = normalizeText(item.q);
     if (!savedNorm) continue;
-
     if (normQ === savedNorm || normQ.includes(savedNorm) || savedNorm.includes(normQ)) {
       return item.a;
     }
-
     const qWords = normQ.split(' ').filter((w) => w.length > 1 && !stopWords.has(w));
     const sWords = savedNorm.split(' ').filter((w) => w.length > 1 && !stopWords.has(w));
     if (qWords.length === 0 || sWords.length === 0) continue;
 
     const matches = sWords.filter((w) => qWords.includes(w)).length;
     const score = matches / Math.max(sWords.length, 1);
-
-    if (score >= 0.5 && score > bestScore) {
+    if (score >= 0.45 && score > bestScore) {
       bestScore = score;
       bestQa = item;
     }
@@ -115,18 +137,26 @@ function localFallbackReply(question, products, qas) {
     greetWords.includes(normQ) ||
     normQ.split(' ').every((w) => greetWords.includes(w) || w === 'bhai' || w === 'bro' || w === 'sir')
   ) {
-    return 'Hello bhai! Batayein main aapki kya help kar sakta hoon? Available apps aur price dekhne ke liye /start dabayein ya apna sawal yahin puchein.';
+    return 'Hello bhai! Welcome to our store. Batayein aapko kis app ke baare me janna hai? Neeche button dabakar saare apps aur price dekh sakte ho!';
   }
 
-  if (/(price|rate|kitne|kitna|cost|app|apk|buy|kharid|list|package)/i.test(normQ)) {
-    const active = Object.values(products || {}).filter(Boolean);
+  const active = Object.values(products || {}).filter((p) => p && p.name);
+  if (/(price|rate|kitne|kitna|cost|app|apk|buy|kharid|list|package|lena|chahiye)/i.test(normQ)) {
     if (active.length > 0) {
-      const list = active.map((p) => `• ${p.name} - ₹${p.price}`).join('\n');
-      return `Abhi ye apps available hain:\n\n${list}\n\nKharidne ke liye /start dabakar "Available Apps Dekhein" par click karein!`;
+      const list = active.map((p) => `• ${p.name} — ₹${p.price}\n  (${p.desc})`).join('\n\n');
+      return `Bhai abhi ye apps available hain:\n\n${list}\n\nKharidne ke liye neeche "Buy Now / Apps Dekhein" button par click karo!`;
     }
   }
 
-  return 'Ji bhai, aap apna sawal thoda detail me batayein ya /start dabakar hamare available apps dekh sakte hain!';
+  if (/(kaise|delivery|milega|setup|install|payment|pay|upi)/i.test(normQ)) {
+    return 'Process ekdam simple aur fast hai bhai: Neeche se apna app select karo, UPI par pay karke screenshot + 12-digit UTR bhejo. Payment verify hote hi aapko turant Secret Code aur Admin ka username mil jayega, jahan aapko app + full setup mil jayega!';
+  }
+
+  if (/(real|fake|trust|scam|proof|work|kaam)/i.test(normQ)) {
+    return '100% genuine aur working setup milta hai bhai! Payment verify hote hi aapko direct Admin se app aur full video setup guide milti hai. Koi bhi aur doubt ho to beshak pucho.';
+  }
+
+  return 'Ji bhai, aap apna doubt thoda aur clear likhkar pucho main zaroor madad karunga — ya neeche button dabakar hamare sabhi available apps aur price check kar sakte ho!';
 }
 
 async function callGemini(question, products, qas) {
@@ -135,31 +165,32 @@ async function callGemini(question, products, qas) {
   }
 
   const activeProducts = Object.values(products || {})
-    .filter(Boolean)
-    .map((p) => `- ${p.name} | Price: ₹${p.price} | Details: ${p.desc}`)
-    .join('\n') || 'Abhi koi app ya package listed nahi hai.';
+    .filter((p) => p && p.name)
+    .map((p) => `- App Name: ${p.name} | Price: ₹${p.price} | Features/Details: ${p.desc}`)
+    .join('\n') || 'Abhi koi app listed nahi hai.';
 
   const qaText = Object.values(qas || {})
-    .filter(Boolean)
-    .map((q, i) => `${i + 1}. Saved Question/Topic: ${q.q}\n   Fixed Answer: ${q.a}`)
-    .join('\n\n') || 'Koi Q&A saved nahi hai.';
+    .filter((q) => q && q.q)
+    .map((q, i) => `${i + 1}. Saved Question: ${q.q}\n   Exact Answer: ${q.a}`)
+    .join('\n\n') || 'Koi extra Q&A saved nahi hai.';
 
-  const prompt = `Tum ek APK, App aur Setup selling store ke smart customer support assistant ho.
+  const prompt = `Tum ek digital Android App / APK aur Setup selling store ke PRO, friendly aur smart salesman ho.
 
-IMPORTANT RULES:
-1. Hamesha natural Hinglish (English letters me Hindi) me short, friendly aur clear reply do. Devanagari Hindi script use mat karo. Agar customer pure English ya Bangla me puche, to usi language me reply do.
-2. Agar customer "Hello", "Hi", "Hey", "Bhai" jaisa greeting bheje, to friendly welcome reply do aur pucho ki unhe kis app ki jankari chahiye.
-3. SMART INTENT MATCHING (Sabse Zaroori): Neeche "Saved Q&A" diye gaye hain. Pehle samjho ki customer asliyat me kya puchna chah raha hai. Chahe customer alag shabd ya alag style use kare (jaise "kya ye real he", "real hai ya fake", "trust kaise karu" — ya "app kaise milega", "bhai mujhe app kaise doge"), agar uska matlab kisi Saved Q&A se match karta hai, to us Saved Q&A ka exact Fixed Answer hi reply karo. Apni taraf se alag answer mat banao.
-4. Agar customer ka sawal kisi Saved Q&A se match nahi hota, to neeche diye "Available Apps" aur "Order Process" ke hisaab se sahi jawab do.
-5. Agar customer buy karna chahe, to bolo ki /start dabakar "Available Apps Dekhein" par click kare.
+TUMHARA KAAM AUR STYLE:
+1. Hamesha natural, confident aur friendly Hinglish (English letters me Hindi) me jawab do (jaise ek real Indian seller customer se "bhai" bolkar baat karta hai). Devanagari Hindi script use mat karo. Agar customer pure English ya Bangla me puche to usi language me jawab do.
+2. POWERFUL PRODUCT SALESMAN BANO: Sirf saved Q&A tak mat ruko! Customer koi bhi general sawal puche — jaise "hello", "kya hai ye app", "kaise kaam karta hai", "price kitna hai", "mobile me chalega kya", "setup kaise hoga", "bharosa kaise karu", "discount milega kya", "buy kaise karu" — sabka smart, convincing aur helpful jawab khud do (2 se 4 chhoti lines me).
+3. SAVED Q&A PRIORITY: Neeche "Saved Q&A" diye hain. Agar customer ka matlab (intent) kisi Saved Q&A se milta hai — chahe usne bilkul alag shabdon me pucha ho — to us Saved Q&A ki jankari zaroor use karo aur usi ke hisaab se jawab do.
+4. Kabhi bhi boring ya robotic reply mat do. Jawab dene ke baad customer ko softly motivate karo ki wo neeche diye "Buy Now / Apps Dekhein" button par click karke apna order place kar sakta hai.
 
-Saved Q&A (Priority #1):
-${qaText}
-
-Available Apps / Packages:
+HAMARE AVAILABLE APPS / PRODUCTS:
 ${activeProducts}
 
-Order Process: Customer app select karke UPI par payment karta hai, phir screenshot aur UTR bhejta hai. Admin verify karke approve karta hai aur customer ko ek secret code + Admin ka username milta hai. Wo secret code Admin ko bhejne par app aur setup mil jata hai.
+BUYING & DELIVERY PROCESS:
+- Customer neeche button se app select karta hai -> QR ya direct "Pay Now" UPI button se payment karta hai -> Payment Screenshot + 12-digit UTR number bhejta hai.
+- Admin verify karke approve karta hai -> Customer ko turant ek Secret Code aur Admin ka Telegram username milta hai -> Wo code Admin ko bhejne par app + full setup video turant mil jata hai.
+
+ADMIN KE SAVED Q&A (Priority #1):
+${qaText}
 
 Customer ka message: "${question}"`;
 
@@ -181,7 +212,7 @@ Customer ka message: "${question}"`;
             contents: [{ parts: [{ text: prompt }] }],
           }),
         },
-        4000
+        4200
       );
       const json = await res.json();
 
@@ -197,7 +228,7 @@ Customer ka message: "${question}"`;
         break;
       }
     } catch (e) {
-      lastError = `${model}: ${e.name === 'AbortError' ? 'Timeout (Slow server)' : e.message}`;
+      lastError = `${model}: ${e.name === 'AbortError' ? 'Timeout' : e.message}`;
     }
   }
 
@@ -235,8 +266,8 @@ async function sendAdminPanel() {
   const s = settings || {};
   const storeOpen = s.storeOpen !== false;
   const aiEnabled = s.aiEnabled !== false;
-  const prodCount = Object.values(products || {}).filter(Boolean).length;
-  const qaCount = Object.values(qas || {}).filter(Boolean).length;
+  const prodCount = Object.values(products || {}).filter((p) => p && p.name).length;
+  const qaCount = Object.values(qas || {}).filter((q) => q && q.q).length;
   const orderArr = Object.values(orders || {}).filter(Boolean);
   const pendingCount = orderArr.filter(
     (o) => o.status === 'pending' || o.status === 'approved_wait_code'
@@ -321,7 +352,7 @@ async function sendAdminQasMenu() {
     text:
       `🧠 <b>AI Question &amp; Answer Control</b>\n\n` +
       `Total Saved Questions: <b>${count}</b>\n\n` +
-      `Aap yahan jitne chahein utne sawal-jawab add kar sakte hain. Customer alag tarike se bhi puchega to AI khud samajh kar aapka saved answer de dega:`,
+      `Yahan aap jitne chahein utne sawal-jawab add kar sakte hain:`,
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [
@@ -366,7 +397,7 @@ async function sendAllQasList() {
 
   await tg('sendMessage', {
     chat_id: ADMIN_ID,
-    text: `📋 <b>All Saved Questions List (${list.length})</b>\n\n${summary}\n\n<i>Kisi question ka answer edit ya delete karne ke liye neeche uske button par tap karein:</i>`,
+    text: `📋 <b>All Saved Questions List (${list.length})</b>\n\n${summary}\n\n<i>Edit ya delete karne ke liye neeche tap karein:</i>`,
     parse_mode: 'HTML',
     reply_markup: { inline_keyboard: keyboard },
   });
@@ -374,43 +405,25 @@ async function sendAllQasList() {
 
 async function sendOrderReviewToAdmin(order) {
   const dupWarn = order.duplicateUtr
-    ? `\n⚠️ <b>ALERT: Ye UTR pehle bhi use ho chuka hai! Dhyan se check karein!</b>\n`
+    ? `\n⚠️ <b>ALERT: Duplicate UTR! Pehle bhi use hua hai!</b>\n`
     : '';
 
-  const statusNote =
-    order.status === 'approved_wait_code'
-      ? `\n✅ <i>Ye request Approved hai — ab neeche "Send Code" dabakar code bhejein.</i>`
-      : `\nScreenshot, Username aur UTR check karke neeche se Approve ya Reject karein:`;
-
   const caption =
-    `🧾 <b>Payment Request #${esc(order.reqNo || '')}</b>\n\n` +
-    `🆔 <b>Order ID:</b> <code>${esc(order.orderId)}</code>\n` +
-    `👤 <b>Name:</b> ${esc(order.fullName || 'Customer')}\n` +
-    `🔗 <b>Username:</b> ${esc(order.userName || 'No Username')}\n` +
-    `🆔 <b>User ID:</b> <code>${esc(order.userId)}</code>\n` +
-    `📱 <b>App / Package:</b> ${esc(order.productName)}\n` +
-    `💰 <b>Amount:</b> ₹${esc(order.price)}\n` +
-    `🔢 <b>UTR Number:</b> <code>${esc(order.utr)}</code>\n` +
+    `🧾 <b>Request #${esc(order.reqNo || '')}</b> • <b>₹${esc(order.price)}</b>\n\n` +
+    `👤 <b>Customer:</b> ${esc(order.fullName || 'Customer')} (${esc(order.userName || 'No Username')})\n` +
+    `📱 <b>App:</b> ${esc(order.productName)}\n` +
+    `🔢 <b>UTR:</b> <code>${esc(order.utr)}</code>\n` +
     `🕒 <b>Time:</b> ${esc(order.createdAt || 'N/A')}` +
-    dupWarn +
-    statusNote;
+    dupWarn;
 
-  const buttons =
-    order.status === 'approved_wait_code'
-      ? {
-          inline_keyboard: [
-            [{ text: '🔑 Send Code', callback_data: `sendcode_${order.orderId}` }],
-            [{ text: '❌ Reject Request', callback_data: `reject_${order.orderId}` }],
-          ],
-        }
-      : {
-          inline_keyboard: [
-            [
-              { text: '✅ Approve', callback_data: `approve_${order.orderId}` },
-              { text: '❌ Reject', callback_data: `reject_${order.orderId}` },
-            ],
-          ],
-        };
+  const buttons = {
+    inline_keyboard: [
+      [
+        { text: '✅ Approve (Direct Send Code)', callback_data: `approve_${order.orderId}` },
+        { text: '❌ Reject', callback_data: `reject_${order.orderId}` },
+      ],
+    ],
+  };
 
   if (order.photoId) {
     await tg('sendPhoto', {
@@ -430,10 +443,102 @@ async function sendOrderReviewToAdmin(order) {
   }
 }
 
+function renderUpiPayPage(upi, amount, appName) {
+  const params = `pa=${encodeURIComponent(upi)}&pn=${encodeURIComponent('App Store')}&am=${encodeURIComponent(amount)}&cu=INR&tn=${encodeURIComponent(appName || 'App Payment')}`;
+  const upiUrl = `upi://pay?${params}`;
+  const gpayUrl = `tez://upi/pay?${params}`;
+  const phonepeUrl = `phonepe://pay?${params}`;
+  const paytmUrl = `paytmmp://pay?${params}`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Pay ₹${esc(amount)}</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0b1120; color: #f8fafc; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .box {
+    width: 100%; max-width: 390px; background: #161f33; border: 1px solid #2a3750;
+    border-radius: 20px; padding: 24px 20px; text-align: center;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.45);
+  }
+  .amt { font-size: 36px; font-weight: 800; color: #10b981; margin: 6px 0; }
+  .app { font-size: 15px; color: #cbd5e1; margin-bottom: 16px; }
+  .btn {
+    display: block; width: 100%; text-decoration: none; border: none; border-radius: 12px;
+    padding: 13px 16px; font-size: 15px; font-weight: 700; color: #fff; margin-bottom: 10px;
+    cursor: pointer;
+  }
+  .btn-main { background: linear-gradient(135deg, #10b981, #059669); font-size: 16px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+  .btn-sub { background: #1e293b; border: 1px solid #334155; padding: 10px 6px; font-size: 13px; margin: 0; }
+  .upi-box {
+    background: #0f172a; border: 1px dashed #3b82f6; border-radius: 12px;
+    padding: 12px; margin: 12px 0; font-family: monospace; font-size: 15px; color: #93c5fd;
+    cursor: pointer;
+  }
+  .note { font-size: 12px; color: #94a3b8; line-height: 1.5; margin-top: 12px; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div style="font-size:13px;color:#94a3b8;font-weight:600;">⚡ INSTANT UPI PAYMENT</div>
+    <div class="amt">₹${esc(amount)}</div>
+    <div class="app">📱 ${esc(appName || 'App Package')}</div>
+
+    <a class="btn btn-main" href="${upiUrl}">⚡ Pay Now (Select Any UPI App)</a>
+
+    <div class="grid">
+      <a class="btn btn-sub" href="${phonepeUrl}">PhonePe</a>
+      <a class="btn btn-sub" href="${gpayUrl}">GPay</a>
+      <a class="btn btn-sub" href="${paytmUrl}">Paytm</a>
+    </div>
+
+    <div class="upi-box" onclick="copyUpi()">
+      ${esc(upi)}<br/>
+      <span id="cpTxt" style="font-family:sans-serif;font-size:11px;color:#64748b;">Tap to Copy UPI ID</span>
+    </div>
+
+    <div class="note">
+      Payment complete hone ke baad wapas Telegram bot me jayein aur apna <b>Screenshot + 12-digit UTR Number</b> bhej dein.
+    </div>
+  </div>
+  <script>
+    setTimeout(function() { window.location.href = "${upiUrl}"; }, 350);
+    function copyUpi() {
+      if (navigator.clipboard) navigator.clipboard.writeText("${esc(upi)}");
+      document.getElementById('cpTxt').textContent = '✅ UPI ID Copied!';
+    }
+  </script>
+</body>
+</html>`;
+}
+
 module.exports = async (req, res) => {
+  // --- DIRECT UPI PAY LAUNCHER PAGE ---
+  if (req.method === 'GET' && req.query && req.query.pay === '1') {
+    const upi = await db('settings/upi');
+    const amount = String(req.query.am || '').replace(/[^\d.]/g, '') || '0';
+    const appName = String(req.query.pn || 'App Package').slice(0, 60);
+    if (!upi) {
+      return res.status(400).send('UPI ID set nahi hai.');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(renderUpiPayPage(upi, amount, appName));
+  }
+
   if (req.method !== 'POST') {
     return res.status(200).send('APK Selling Bot is Live!');
   }
+
+  const host = (req.headers && req.headers.host) || 'devanbot.vercel.app';
+  const baseUrl = `https://${host}`;
 
   try {
     const update = req.body;
@@ -446,6 +551,100 @@ module.exports = async (req, res) => {
       const data = cb.data;
       const isAdmin = chatId === ADMIN_ID;
 
+      // --- DIRECT APPROVE (NO SEND CODE STEP, AUTO-DELETE MESSAGE) ---
+      if (isAdmin && data.startsWith('approve_')) {
+        const orderId = data.replace('approve_', '');
+        const [order, adminUsername] = await Promise.all([
+          db(`orders/${orderId}`),
+          db('settings/username'),
+        ]);
+
+        if (!order || (order.status !== 'pending' && order.status !== 'approved_wait_code')) {
+          await tg('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: 'Ye request pehle hi process ho chuki hai.',
+          });
+          await safeDelete(ADMIN_ID, msgId);
+          return res.status(200).send('OK');
+        }
+
+        if (!adminUsername) {
+          await tg('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: '⚠️ Pehle Admin Panel me apna Username set karein!',
+            show_alert: true,
+          });
+          return res.status(200).send('OK');
+        }
+
+        const code = generateSecretCode();
+        const cleanUser = adminUsername.replace(/^@/, '');
+        const approvedTime = getISTTimeStr();
+
+        await db(`orders/${orderId}`, 'PATCH', {
+          status: 'code_sent',
+          verifyCode: code,
+          approvedAt: approvedTime,
+          dateStr: getISTDateStr(),
+        });
+
+        // Customer ko direct Secret Code + Admin Username bhejna
+        await tg('sendMessage', {
+          chat_id: order.userId,
+          text:
+            `✅ <b>Payment Approved!</b>\n\n` +
+            `📱 <b>App:</b> ${esc(order.productName)} (₹${esc(order.price)})\n` +
+            `🔐 <b>Secret Code:</b> <code>${esc(code)}</code>\n` +
+            `👤 <b>Admin:</b> @${esc(cleanUser)}\n\n` +
+            `👉 Upar wala <b>Secret Code</b> copy karo aur seedha @${esc(cleanUser)} par bhej do. Turant app + setup mil jayega!`,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: `💬 @${cleanUser} ko Code Bhejein`, url: `https://t.me/${cleanUser}` }],
+              [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+            ],
+          },
+        });
+
+        // Admin ki screen se request message delete + clean toast (koi extra popup message nahi)
+        await safeDelete(ADMIN_ID, msgId);
+        await tg('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `✅ Approved! Code ${code} sent`,
+        });
+        return res.status(200).send('OK');
+      }
+
+      // --- DIRECT REJECT (AUTO-DELETE MESSAGE) ---
+      if (isAdmin && data.startsWith('reject_')) {
+        const orderId = data.replace('reject_', '');
+        const order = await db(`orders/${orderId}`);
+
+        if (order && (order.status === 'pending' || order.status === 'approved_wait_code')) {
+          await db(`orders/${orderId}`, 'PATCH', { status: 'rejected' });
+          await tg('sendMessage', {
+            chat_id: order.userId,
+            text:
+              '❌ <b>Payment Verify Nahi Ho Saka</b>\n\n' +
+              'Aapki request reject ho gayi hai. Please sahi screenshot aur 12-digit UTR check karke dobara try karein.',
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
+                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+              ],
+            },
+          });
+        }
+
+        await safeDelete(ADMIN_ID, msgId);
+        await tg('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: '❌ Request Rejected & Removed',
+        });
+        return res.status(200).send('OK');
+      }
+
       await tg('answerCallbackQuery', { callback_query_id: cb.id });
 
       // --- ADMIN PANEL CONTROLS ---
@@ -455,7 +654,7 @@ module.exports = async (req, res) => {
           await sendAdminPanel();
         } else if (data === 'adm_test_ai') {
           const [products, qas] = await Promise.all([db('products'), db('qas')]);
-          const test = await callGemini('Hello', products, qas);
+          const test = await callGemini('Hello bhai apps kaise milenge?', products, qas);
           if (test.ok) {
             await tg('sendMessage', {
               chat_id: ADMIN_ID,
@@ -472,10 +671,8 @@ module.exports = async (req, res) => {
             await tg('sendMessage', {
               chat_id: ADMIN_ID,
               text:
-                `❌ <b>Gemini AI Error Mila Hai:</b>\n\n` +
-                `<code>${esc(test.error)}</code>\n\n` +
-                `👉 Vercel → Settings → Environment Variables me <b>GEMINI_API_KEY</b> check/update karke <b>Redeploy</b> karein.\n` +
-                `<i>(Tab tak smart backup system aapke saved Q&amp;A aur Hello ka jawab khud deta rahega.)</i>`,
+                `❌ <b>Gemini AI Error:</b>\n<code>${esc(test.error)}</code>\n\n` +
+                `<i>(Tab tak smart backup system customer ko reply deta rahega.)</i>`,
               parse_mode: 'HTML',
               reply_markup: {
                 inline_keyboard: [[{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }]],
@@ -543,7 +740,7 @@ module.exports = async (req, res) => {
           await db(`products/${id}`, 'DELETE');
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: '🗑️ App aur uska price delete ho gaya hai.',
+            text: '🗑️ App delete ho gaya hai.',
             reply_markup: {
               inline_keyboard: [[{ text: '🔙 Back to Apps', callback_data: 'adm_apps' }]],
             },
@@ -618,7 +815,7 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_set_user' });
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: '👤 Apna <b>Telegram Username</b> bhejein (jaise <code>@yourname</code>).\nApprove aur Send Code karne par customer ko yahi username jayega:',
+            text: '👤 Apna <b>Telegram Username</b> bhejein (jaise <code>@yourname</code>):',
             parse_mode: 'HTML',
             reply_markup: CANCEL_KB,
           });
@@ -626,7 +823,7 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_set_welcome' });
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: '✏️ Naya <b>Welcome Message</b> likhkar bhejein jo customer ko /start dabane par dikhega:',
+            text: '✏️ Naya <b>Welcome Message</b> likhkar bhejein:',
             parse_mode: 'HTML',
             reply_markup: CANCEL_KB,
           });
@@ -634,25 +831,11 @@ module.exports = async (req, res) => {
           const curr = await db('settings/storeOpen');
           const next = curr === false ? true : false;
           await db('settings/storeOpen', 'PUT', next);
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text: next
-              ? '🟢 <b>Store ON ho gaya hai!</b> Ab customers payment kar sakte hain.'
-              : '🔴 <b>Store OFF ho gaya hai!</b> Abhi naye orders pause kar diye gaye hain.',
-            parse_mode: 'HTML',
-          });
           await sendAdminPanel();
         } else if (data === 'adm_toggle_ai') {
           const curr = await db('settings/aiEnabled');
           const next = curr === false ? true : false;
           await db('settings/aiEnabled', 'PUT', next);
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text: next
-              ? '🤖 <b>AI Auto-Reply ON ho gaya hai!</b>'
-              : '🤖 <b>AI Auto-Reply OFF kar diya gaya hai.</b>',
-            parse_mode: 'HTML',
-          });
           await sendAdminPanel();
         } else if (data === 'adm_sales') {
           const orders = (await db('orders')) || {};
@@ -679,10 +862,9 @@ module.exports = async (req, res) => {
               `• Orders: <b>${todayApproved.length}</b>\n` +
               `• Earnings: <b>₹${todayRev}</b>\n\n` +
               `💰 <b>Total Overall Sale:</b>\n` +
-              `• Total Approved Orders: <b>${approved.length}</b>\n` +
+              `• Approved Orders: <b>${approved.length}</b>\n` +
               `• Total Earnings: <b>₹${totalRev}</b>\n\n` +
-              `⏳ Pending Requests: <b>${pendingCnt}</b>\n` +
-              `❌ Rejected Requests: <b>${rejectedCnt}</b>`,
+              `⏳ Pending: <b>${pendingCnt}</b> | ❌ Rejected: <b>${rejectedCnt}</b>`,
             parse_mode: 'HTML',
             reply_markup: {
               inline_keyboard: [[{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }]],
@@ -692,7 +874,7 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_check_code' });
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: '🔍 Customer ne jo <b>Secret Code</b> bheja hai wo yahan bhejein (jaise <code>SEC-8K4M2P</code>):',
+            text: '🔍 Customer ka <b>Secret Code</b> bhejein (jaise <code>SEC-8K4M2P</code>):',
             parse_mode: 'HTML',
             reply_markup: CANCEL_KB,
           });
@@ -701,7 +883,7 @@ module.exports = async (req, res) => {
           if (pending.length === 0) {
             await tg('sendMessage', {
               chat_id: ADMIN_ID,
-              text: '✅ Abhi koi bhi pending payment request nahi hai.',
+              text: '✅ Abhi koi pending payment request nahi hai.',
               reply_markup: {
                 inline_keyboard: [[{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }]],
               },
@@ -714,16 +896,9 @@ module.exports = async (req, res) => {
         } else if (data.startsWith('adm_viewreq_')) {
           const orderId = data.replace('adm_viewreq_', '');
           const order = await db(`orders/${orderId}`);
-          if (!order) {
-            await tg('sendMessage', { chat_id: ADMIN_ID, text: 'Ye request nahi mili.' });
-          } else if (order.status === 'pending' || order.status === 'approved_wait_code') {
+          await safeDelete(ADMIN_ID, msgId);
+          if (order && (order.status === 'pending' || order.status === 'approved_wait_code')) {
             await sendOrderReviewToAdmin(order);
-          } else {
-            await tg('sendMessage', {
-              chat_id: ADMIN_ID,
-              text: `ℹ️ Request #${esc(order.reqNo)} already processed hai (Status: <b>${esc(order.status)}</b>${order.verifyCode ? `, Code: <code>${esc(order.verifyCode)}</code>` : ''}).`,
-              parse_mode: 'HTML',
-            });
           }
         } else if (data === 'adm_codes') {
           const orders = (await db('orders')) || {};
@@ -743,7 +918,7 @@ module.exports = async (req, res) => {
           } else {
             const list = sent
               .map((o) => {
-                const badge = o.status === 'delivered' ? '✅ Delivered' : '⏳ Pending Delivery';
+                const badge = o.status === 'delivered' ? '✅ Delivered' : '⏳ Pending';
                 return (
                   `🔑 <code>${esc(o.verifyCode)}</code> (${badge})\n` +
                   `   👤 ${esc(o.userName)} | 📱 ${esc(o.productName)} (₹${esc(o.price)})\n` +
@@ -754,11 +929,11 @@ module.exports = async (req, res) => {
 
             await tg('sendMessage', {
               chat_id: ADMIN_ID,
-              text: `🔑 <b>Sent Secret Codes List:</b>\n\n${list}`,
+              text: `🔑 <b>Sent Secret Codes:</b>\n\n${list}`,
               parse_mode: 'HTML',
               reply_markup: {
                 inline_keyboard: [
-                  [{ text: '🔍 Verify Any Code', callback_data: 'adm_check_code' }],
+                  [{ text: '🔍 Check Any Code', callback_data: 'adm_check_code' }],
                   [{ text: '🔙 Back to Admin Panel', callback_data: 'adm_home' }],
                 ],
               },
@@ -766,122 +941,6 @@ module.exports = async (req, res) => {
           }
         }
 
-        return res.status(200).send('OK');
-      }
-
-      // --- STEP 1: APPROVE REQUEST -> SHOW "SEND CODE" BUTTON ---
-      if (isAdmin && data.startsWith('approve_')) {
-        const orderId = data.replace('approve_', '');
-        const order = await db(`orders/${orderId}`);
-
-        if (!order || order.status !== 'pending') {
-          await tg('sendMessage', { chat_id: ADMIN_ID, text: 'Ye request pehle hi process ho chuki hai.' });
-        } else {
-          await db(`orders/${orderId}`, 'PATCH', { status: 'approved_wait_code' });
-
-          await tg('editMessageReplyMarkup', {
-            chat_id: ADMIN_ID,
-            message_id: msgId,
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '🔑 Send Code', callback_data: `sendcode_${orderId}` }],
-                [{ text: '❌ Reject Request', callback_data: `reject_${orderId}` }],
-              ],
-            },
-          });
-
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text:
-              `✅ <b>Request #${esc(order.reqNo)} Approved!</b>\n` +
-              `👤 Customer: ${esc(order.userName)}\n\n` +
-              `Ab neeche <b>🔑 Send Code</b> button par tap karein taaki customer ko aapka username aur secret code mil jaye:`,
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '🔑 Send Code', callback_data: `sendcode_${orderId}` }],
-              ],
-            },
-          });
-        }
-        return res.status(200).send('OK');
-      }
-
-      // --- STEP 2: SEND CODE -> GENERATE SECRET CODE & DROP USERNAME ---
-      if (isAdmin && data.startsWith('sendcode_')) {
-        const orderId = data.replace('sendcode_', '');
-        const [order, adminUsername] = await Promise.all([
-          db(`orders/${orderId}`),
-          db('settings/username'),
-        ]);
-
-        if (!order || order.status !== 'approved_wait_code') {
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text: 'Is order ka code pehle hi bheja ja chuka hai ya ye reject ho gaya hai.',
-          });
-        } else if (!adminUsername) {
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text: '⚠️ Pehle apna Telegram Username set karein, phir dobara <b>🔑 Send Code</b> dabayein!',
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [[{ text: '👤 Set Username Now', callback_data: 'adm_set_user' }]],
-            },
-          });
-        } else {
-          const code = generateSecretCode();
-          const cleanUser = adminUsername.replace(/^@/, '');
-          const approvedTime = getISTTimeStr();
-
-          await db(`orders/${orderId}`, 'PATCH', {
-            status: 'code_sent',
-            verifyCode: code,
-            approvedAt: approvedTime,
-            dateStr: getISTDateStr(),
-          });
-
-          await tg('sendMessage', {
-            chat_id: order.userId,
-            text:
-              `✅ <b>Aapka Payment Approve Ho Gaya Hai!</b>\n\n` +
-              `📱 <b>Package:</b> ${esc(order.productName)} (₹${esc(order.price)})\n` +
-              `🔐 <b>Aapka Secret Code:</b> <code>${esc(code)}</code>\n` +
-              `👤 <b>Admin Username:</b> @${esc(cleanUser)}\n\n` +
-              `👉 Upar diya gaya <b>Secret Code</b> copy karein aur seedha @${esc(cleanUser)} par bhej dein. Code bhejte hi aapko aapka app aur setup mil jayega!`,
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: `💬 @${cleanUser} ko Secret Code Bhejein`, url: `https://t.me/${cleanUser}` }],
-              ],
-            },
-          });
-
-          await tg('editMessageReplyMarkup', {
-            chat_id: ADMIN_ID,
-            message_id: msgId,
-            reply_markup: { inline_keyboard: [] },
-          });
-
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text:
-              `🚀 <b>Secret Code Customer ko Bhej Diya Gaya!</b>\n\n` +
-              `🧾 Request: #${esc(order.reqNo)} (<code>${esc(orderId)}</code>)\n` +
-              `👤 Customer: ${esc(order.fullName)} (${esc(order.userName)})\n` +
-              `📱 Package: ${esc(order.productName)} (₹${esc(order.price)})\n` +
-              `🔢 UTR: <code>${esc(order.utr)}</code>\n` +
-              `🔐 <b>Sent Secret Code:</b> <code>${esc(code)}</code>\n\n` +
-              `Jab ye customer aapko DM me <code>${esc(code)}</code> bheje, to app dene ke baad neeche "Mark Delivered" daba dein:`,
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '✅ Mark as Delivered', callback_data: `delivered_${orderId}` }],
-                [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
-              ],
-            },
-          });
-        }
         return res.status(200).send('OK');
       }
 
@@ -898,35 +957,23 @@ module.exports = async (req, res) => {
           });
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: `✅ Code <code>${esc(order.verifyCode)}</code> (${esc(order.userName)}) ko <b>Delivered</b> mark kar diya gaya hai. Ab ye code dobara use nahi ho sakta.`,
+            text: `✅ Code <code>${esc(order.verifyCode)}</code> ko <b>Delivered</b> mark kar diya gaya.`,
             parse_mode: 'HTML',
           });
         }
         return res.status(200).send('OK');
       }
 
-      // --- REJECT REQUEST ---
-      if (isAdmin && data.startsWith('reject_')) {
-        const orderId = data.replace('reject_', '');
-        const order = await db(`orders/${orderId}`);
-
-        if (order && (order.status === 'pending' || order.status === 'approved_wait_code')) {
-          await db(`orders/${orderId}`, 'PATCH', { status: 'rejected' });
-          await tg('sendMessage', {
-            chat_id: order.userId,
-            text: '❌ Aapki payment request reject kar di gayi hai (payment verify nahi ho saka). Please sahi screenshot aur UTR check karke dobara try karein.',
-          });
-          await tg('editMessageReplyMarkup', {
-            chat_id: ADMIN_ID,
-            message_id: msgId,
-            reply_markup: { inline_keyboard: [] },
-          });
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text: `❌ Request #${esc(order.reqNo)} (<code>${esc(orderId)}</code>) reject kar di gayi.`,
-            parse_mode: 'HTML',
-          });
-        }
+      // --- CUSTOMER: ANY DOUBT BUTTON ---
+      if (data === 'any_doubt') {
+        await db(`states/${chatId}`, 'DELETE');
+        await tg('sendMessage', {
+          chat_id: chatId,
+          text:
+            `💬 <b>Pucho bhai kya janna hai?</b>\n\n` +
+            `App, price, setup ya payment se juda koi bhi sawal seedha neeche likhkar bhejo — main turant reply karunga 👇`,
+          parse_mode: 'HTML',
+        });
         return res.status(200).send('OK');
       }
 
@@ -941,6 +988,9 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text: '🔴 Store abhi temporarily close hai. Please thodi der baad try karein!',
+            reply_markup: {
+              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
+            },
           });
           return res.status(200).send('OK');
         }
@@ -949,15 +999,22 @@ module.exports = async (req, res) => {
         if (available.length === 0) {
           await tg('sendMessage', {
             chat_id: chatId,
-            text: 'Abhi koi app ya package listed nahi hai. Please thodi der baad check karein.',
+            text: 'Abhi koi app listed nahi hai. Please thodi der baad check karein.',
+            reply_markup: {
+              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
+            },
           });
         } else {
           const buttons = available.map(([id, p]) => [
-            { text: `📱 ${p.name} - ₹${p.price}`, callback_data: `view_${id}` },
+            { text: `📱 ${p.name} — ₹${p.price}`, callback_data: `view_${id}` },
           ]);
+          buttons.push([{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]);
           await tg('sendMessage', {
             chat_id: chatId,
-            text: 'Neeche available Apps aur Setup packages ki list hai. Details dekhne ke liye select karein:',
+            text:
+              `✨ <b>Available Apps &amp; Setup Packages</b>\n\n` +
+              `Neeche kisi bhi app par tap karke uski details dekhein ya buy karein 👇`,
+            parse_mode: 'HTML',
             reply_markup: { inline_keyboard: buttons },
           });
         }
@@ -970,13 +1027,15 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text:
-              `📱 <b>${esc(p.name)}</b>\n\n` +
-              `💰 <b>Price:</b> ₹${esc(p.price)}\n` +
-              `📝 <b>Details:</b> ${esc(p.desc)}`,
+              `📱 <b>${esc(p.name)}</b>\n` +
+              `━━━━━━━━━━━━━━━━━━\n` +
+              `💰 <b>Price:</b> ₹${esc(p.price)}\n\n` +
+              `📝 <b>Details:</b>\n${esc(p.desc)}`,
             parse_mode: 'HTML',
             reply_markup: {
               inline_keyboard: [
-                [{ text: `💳 Buy Now (₹${p.price})`, callback_data: `buy_${id}` }],
+                [{ text: `⚡ Buy Now — ₹${p.price}`, callback_data: `buy_${id}` }],
+                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
                 [{ text: '🔙 Back to All Apps', callback_data: 'list_products' }],
               ],
             },
@@ -1004,9 +1063,12 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text:
-              `⏳ <b>Aapki ek payment request (#${esc(alreadyPending.reqNo)}) pehle se pending hai!</b>\n\n` +
-              `Jab tak Admin use Approve ya Reject nahi kar dete, aap nayi request nahi bhej sakte. Please thoda wait karein.`,
+              `⏳ <b>Aapki Request (#${esc(alreadyPending.reqNo)}) pehle se pending hai!</b>\n\n` +
+              `Admin verify kar rahe hain. Jab tak ye request approve ya reject nahi hoti, nayi request nahi bhej sakte.`,
             parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
+            },
           });
           return res.status(200).send('OK');
         }
@@ -1020,7 +1082,8 @@ module.exports = async (req, res) => {
           });
         } else {
           const upiLink = `upi://pay?pa=${s.upi}&pn=AppStore&am=${p.price}&cu=INR`;
-          const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=350x350&data=${encodeURIComponent(upiLink)}`;
+          const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=500x500&margin=30&ecc=M&format=png&color=0f172a&bgcolor=ffffff&data=${encodeURIComponent(upiLink)}`;
+          const payPageUrl = `${baseUrl}/api/webhook?pay=1&am=${encodeURIComponent(p.price)}&pn=${encodeURIComponent(p.name)}`;
 
           await db(`states/${chatId}`, 'PUT', {
             action: 'awaiting_payment',
@@ -1033,15 +1096,20 @@ module.exports = async (req, res) => {
             chat_id: chatId,
             photo: qrUrl,
             caption:
-              `💳 <b>Payment Details</b>\n\n` +
-              `📱 <b>App / Package:</b> ${esc(p.name)}\n` +
+              `💳 <b>Payment Checkout</b>\n` +
+              `━━━━━━━━━━━━━━━━━━\n` +
+              `📱 <b>App:</b> ${esc(p.name)}\n` +
               `💰 <b>Amount:</b> ₹${esc(p.price)}\n` +
               `🏦 <b>UPI ID:</b> <code>${esc(s.upi)}</code>\n\n` +
-              `Upar diye QR code par ₹${esc(p.price)} pay karein.\n` +
-              `Payment ke baad yahin par <b>Payment Screenshot</b> bhejein aur saath me <b>12-digit UTR Number</b> likhein.`,
+              `👇 QR scan karein ya neeche <b>Pay Now</b> dabakar seedha UPI app se pay karein.\n` +
+              `Payment ke baad <b>Screenshot</b> + <b>12-digit UTR Number</b> yahin bhejein.`,
             parse_mode: 'HTML',
             reply_markup: {
-              inline_keyboard: [[{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }]],
+              inline_keyboard: [
+                [{ text: `⚡ Pay Now (₹${p.price}) — UPI Apps`, url: payPageUrl }],
+                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+                [{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }],
+              ],
             },
           });
         }
@@ -1049,7 +1117,13 @@ module.exports = async (req, res) => {
         await db(`states/${chatId}`, 'DELETE');
         await tg('sendMessage', {
           chat_id: chatId,
-          text: 'Payment process cancel kar diya gaya hai. Dobara dekhne ke liye /start dabayein.',
+          text: 'Payment cancel ho gaya hai. Dubara dekhne ke liye neeche click karein:',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
+              [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+            ],
+          },
         });
       }
 
@@ -1078,15 +1152,20 @@ module.exports = async (req, res) => {
         const customWelcome = await db('settings/welcomeMsg');
         const welcomeText =
           customWelcome ||
-          'Hello! Hamare Store me aapka swagat hai.\n\nNeeche button dabakar available Apps & Setup packages dekhein, ya koi bhi sawal seedha yahan likhkar puchein:';
+          `👋 <b>Hello ${esc(msg.from.first_name || 'Bhai')}! Store me aapka swagat hai.</b>\n\n` +
+          `Neeche button dabakar hamare sabhi <b>Apps &amp; Setup</b> dekhein, ya koi bhi sawal puchne ke liye <b>Any Doubt</b> par click karein 👇`;
 
-        const startButtons = [[{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }]];
+        const startButtons = [
+          [{ text: '📱 Available Apps Dekhein', callback_data: 'list_products' }],
+          [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+        ];
         if (isAdmin) {
           startButtons.push([{ text: '⚙️ Open Admin Panel', callback_data: 'adm_home' }]);
         }
         await tg('sendMessage', {
           chat_id: chatId,
           text: welcomeText,
+          parse_mode: 'HTML',
           reply_markup: { inline_keyboard: startButtons },
         });
         return res.status(200).send('OK');
@@ -1174,7 +1253,6 @@ module.exports = async (req, res) => {
             reply_markup: {
               inline_keyboard: [
                 [{ text: '➕ Ek aur App Add Karein', callback_data: 'adm_add_app' }],
-                [{ text: '📱 Apps Manager', callback_data: 'adm_apps' }],
                 [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
               ],
             },
@@ -1188,10 +1266,7 @@ module.exports = async (req, res) => {
             text: `✅ Price update ho gaya: <b>₹${esc(cleanPrice)}</b>`,
             parse_mode: 'HTML',
             reply_markup: {
-              inline_keyboard: [
-                [{ text: '📱 Back to Apps', callback_data: 'adm_apps' }],
-                [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
-              ],
+              inline_keyboard: [[{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }]],
             },
           });
         } else if (state.action === 'adm_edit_desc') {
@@ -1201,17 +1276,14 @@ module.exports = async (req, res) => {
             chat_id: ADMIN_ID,
             text: '✅ App ki details update ho gayi hain.',
             reply_markup: {
-              inline_keyboard: [
-                [{ text: '📱 Back to Apps', callback_data: 'adm_apps' }],
-                [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
-              ],
+              inline_keyboard: [[{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }]],
             },
           });
         } else if (state.action === 'adm_add_qa_q') {
           await db(`states/${ADMIN_ID}`, 'PUT', { action: 'adm_add_qa_a', q: text });
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: `💬 <b>Step 2/2 — Answer Bhejein:</b>\n\nQuestion: <i>${esc(text)}</i>\n\nAb iska exact <b>Answer</b> likhkar bhejein jo AI customer ko reply karega:`,
+            text: `💬 <b>Step 2/2 — Answer Bhejein:</b>\n\nQuestion: <i>${esc(text)}</i>\n\nAb iska exact <b>Answer</b> likhkar bhejein:`,
             parse_mode: 'HTML',
             reply_markup: CANCEL_KB,
           });
@@ -1221,12 +1293,11 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: `🧠 <b>Question &amp; Answer Save Ho Gaya!</b>\n\n❓ <b>Q:</b> ${esc(state.q)}\n💬 <b>A:</b> ${esc(text)}`,
+            text: `🧠 <b>Question &amp; Answer Save Ho Gaya!</b>\n\n❓ ${esc(state.q)}\n💬 ${esc(text)}`,
             parse_mode: 'HTML',
             reply_markup: {
               inline_keyboard: [
                 [{ text: '➕ Add Another Question', callback_data: 'adm_add_qa' }],
-                [{ text: '📋 All Questions List', callback_data: 'adm_list_qas' }],
                 [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
               ],
             },
@@ -1236,12 +1307,9 @@ module.exports = async (req, res) => {
           await db(`states/${ADMIN_ID}`, 'DELETE');
           await tg('sendMessage', {
             chat_id: ADMIN_ID,
-            text: '✅ Answer update ho gaya hai!',
+            text: '✅ Answer update ho gaya!',
             reply_markup: {
-              inline_keyboard: [
-                [{ text: '📋 All Questions List', callback_data: 'adm_list_qas' }],
-                [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
-              ],
+              inline_keyboard: [[{ text: '📋 All Questions List', callback_data: 'adm_list_qas' }]],
             },
           });
         } else if (state.action === 'adm_check_code') {
@@ -1258,10 +1326,7 @@ module.exports = async (req, res) => {
               text: `❌ Code <code>${esc(searchCode)}</code> ka koi record nahi mila (Fake ya galat code hai).`,
               parse_mode: 'HTML',
               reply_markup: {
-                inline_keyboard: [
-                  [{ text: '🔍 Dusra Code Check Karein', callback_data: 'adm_check_code' }],
-                  [{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }],
-                ],
+                inline_keyboard: [[{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }]],
               },
             });
           } else {
@@ -1270,19 +1335,16 @@ module.exports = async (req, res) => {
             if (!isDelivered) {
               kb.push([{ text: '✅ Mark as Delivered', callback_data: `delivered_${found.orderId}` }]);
             }
-            kb.push([{ text: '🔍 Dusra Code Check Karein', callback_data: 'adm_check_code' }]);
             kb.push([{ text: '⚙️ Admin Panel', callback_data: 'adm_home' }]);
 
             await tg('sendMessage', {
               chat_id: ADMIN_ID,
               text:
-                `${isDelivered ? '⚠️ <b>YE CODE PEHLE DELIVER HO CHUKA HAI!</b>' : '✅ <b>Secret Code 100% Real &amp; Verified Hai!</b>'}\n\n` +
+                `${isDelivered ? '⚠️ <b>YE CODE PEHLE DELIVER HO CHUKA HAI!</b>' : '✅ <b>Secret Code 100% Verified Hai!</b>'}\n\n` +
                 `🔐 <b>Code:</b> <code>${esc(found.verifyCode)}</code>\n` +
                 `👤 <b>Customer:</b> ${esc(found.fullName)} (${esc(found.userName)})\n` +
-                `📱 <b>Package:</b> ${esc(found.productName)}\n` +
-                `💰 <b>Amount:</b> ₹${esc(found.price)}\n` +
-                `🔢 <b>UTR:</b> <code>${esc(found.utr)}</code>\n` +
-                `🕒 <b>Approved Time:</b> ${esc(found.approvedAt || 'N/A')}`,
+                `📱 <b>Package:</b> ${esc(found.productName)} (₹${esc(found.price)})\n` +
+                `🔢 <b>UTR:</b> <code>${esc(found.utr)}</code>`,
               parse_mode: 'HTML',
               reply_markup: { inline_keyboard: kb },
             });
@@ -1292,7 +1354,7 @@ module.exports = async (req, res) => {
         return res.status(200).send('OK');
       }
 
-      // --- CUSTOMER PAYMENT PROOF (SCREENSHOT + UTR) ---
+      // --- CUSTOMER PAYMENT PROOF (STRICT 12-DIGIT UTR + SCREENSHOT) ---
       if (state && state.action === 'awaiting_payment') {
         const pendingOrders = await getPendingOrders();
         const alreadyPending = pendingOrders.find((o) => String(o.userId) === chatId);
@@ -1300,7 +1362,7 @@ module.exports = async (req, res) => {
           await db(`states/${chatId}`, 'DELETE');
           await tg('sendMessage', {
             chat_id: chatId,
-            text: `⏳ Aapki ek request (#${esc(alreadyPending.reqNo)}) pehle se pending hai. Jab tak wo approve ya reject na ho, nayi request nahi bhej sakte.`,
+            text: `⏳ Aapki ek request (#${esc(alreadyPending.reqNo)}) pehle se pending hai. Jab tak wo verify nahi hoti, nayi request nahi bhej sakte.`,
             parse_mode: 'HTML',
           });
           return res.status(200).send('OK');
@@ -1308,36 +1370,85 @@ module.exports = async (req, res) => {
 
         let photoId = state.photoId || '';
         let utr = state.utr || '';
+        let gotNewPhoto = false;
+        let badUtrAttempt = false;
 
         if (msg.photo && msg.photo.length > 0) {
           photoId = msg.photo[msg.photo.length - 1].file_id;
-          if (msg.caption && msg.caption.trim().length >= 4) {
-            utr = msg.caption.trim();
+          gotNewPhoto = true;
+          if (msg.caption && msg.caption.trim()) {
+            const validCapUtr = extract12DigitUTR(msg.caption);
+            if (validCapUtr) {
+              utr = validCapUtr;
+            } else {
+              badUtrAttempt = true;
+            }
           }
-        } else if (text.length >= 4) {
-          utr = text;
+        } else if (text) {
+          const validTextUtr = extract12DigitUTR(text);
+          if (validTextUtr) {
+            utr = validTextUtr;
+          } else {
+            badUtrAttempt = true;
+          }
         }
 
+        // Wrong UTR (< 12 digits ya galat format)
+        if (badUtrAttempt && !utr) {
+          if (gotNewPhoto) {
+            await db(`states/${chatId}`, 'PATCH', { photoId });
+          }
+          await tg('sendMessage', {
+            chat_id: chatId,
+            text:
+              `${gotNewPhoto ? '📸 <b>Screenshot mil gaya hai!</b>\n\n' : ''}` +
+              `❌ <b>Wrong UTR Number!</b>\n\n` +
+              `UTR number hamesha <b>12 digits</b> (12 anko) ka hota hai.\n` +
+              `Please apne UPI app (PhonePe / GPay / Paytm) ki <b>Payment History</b> me jakar sahi <b>12-digit UTR / Ref Number</b> nikal kar bhejein.`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }],
+                [{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }],
+              ],
+            },
+          });
+          return res.status(200).send('OK');
+        }
+
+        // Photo mila, 12-digit UTR baki hai
         if (photoId && !utr) {
           await db(`states/${chatId}`, 'PATCH', { photoId });
           await tg('sendMessage', {
             chat_id: chatId,
-            text: '📸 Payment screenshot mil gaya hai!\nAb please isi payment ka <b>12-digit UTR Number</b> likhkar bhejein.',
+            text:
+              `📸 <b>Payment Screenshot mil gaya hai!</b>\n\n` +
+              `Ab please apne UPI app ki <b>Payment History</b> se is payment ka exact <b>12-digit UTR Number</b> likhkar bhejein.`,
             parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }]],
+            },
           });
           return res.status(200).send('OK');
         }
 
+        // Valid 12-digit UTR mila, Screenshot baki hai
         if (!photoId && utr) {
           await db(`states/${chatId}`, 'PATCH', { utr });
           await tg('sendMessage', {
             chat_id: chatId,
-            text: `🔢 UTR Number (<code>${esc(utr)}</code>) mil gaya hai!\nAb please payment ka <b>Screenshot (Photo)</b> bhi bhejein.`,
+            text:
+              `✅ <b>12-digit UTR Number mil gaya:</b> <code>${esc(utr)}</code>\n\n` +
+              `Ab please isi payment ka <b>Screenshot (Photo)</b> bhi yahin bhejein.`,
             parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '❌ Cancel Payment', callback_data: 'cancel_pay' }]],
+            },
           });
           return res.status(200).send('OK');
         }
 
+        // Screenshot + Valid 12-digit UTR dono mil gaye -> Submit!
         if (photoId && utr) {
           const [p, prevCounter, allOrders] = await Promise.all([
             db(`products/${state.productId}`),
@@ -1348,10 +1459,9 @@ module.exports = async (req, res) => {
           const reqNo = (Number(prevCounter) || 0) + 1;
           await db('settings/reqCounter', 'PUT', reqNo);
 
-          const normUtr = utr.trim().toLowerCase();
           const existingArr = Object.values(allOrders || {}).filter(Boolean);
           const duplicateUtr = existingArr.some(
-            (o) => o.utr && o.utr.trim().toLowerCase() === normUtr && o.status !== 'rejected'
+            (o) => o.utr && String(o.utr).trim() === utr && o.status !== 'rejected'
           );
 
           const orderId = 'ORD' + Date.now().toString().slice(-5);
@@ -1379,47 +1489,28 @@ module.exports = async (req, res) => {
           await tg('sendMessage', {
             chat_id: chatId,
             text:
-              `✅ <b>Aapki Payment Request (#${reqNo}) Submit Ho Gayi Hai!</b>\n\n` +
-              `Admin aapka screenshot aur UTR check kar rahe hain. Approve hote hi aapko yahin par Secret Code aur Admin ka username mil jayega.\n` +
-              `<i>(Jab tak ye request verify nahi hoti, please nayi request na bhejein.)</i>`,
-            parse_mode: 'HTML',
-          });
-
-          const totalPending =
-            existingArr.filter((o) => o.status === 'pending' || o.status === 'approved_wait_code')
-              .length + 1;
-
-          await tg('sendMessage', {
-            chat_id: ADMIN_ID,
-            text:
-              `🔔 <b>New Payment Request Aayi Hai!</b>\n` +
-              `📌 <b>Total Pending Requests: ${totalPending}</b>\n\n` +
-              `🧾 Request #${reqNo}\n` +
-              `👤 Customer: ${esc(fullName)} (${esc(userName)})\n` +
-              `📱 Package: ${esc(orderData.productName)} (₹${esc(orderData.price)})\n` +
-              `🔢 UTR: <code>${esc(utr)}</code>` +
-              (duplicateUtr ? `\n⚠️ <b>WARNING: Duplicate UTR Detected!</b>` : ''),
+              `✅ <b>Request #${reqNo} Submit Ho Gayi Hai!</b>\n\n` +
+              `Admin aapka payment verify kar rahe hain. Approve hote hi aapko turant yahin par <b>Secret Code</b> aur <b>Admin Username</b> mil jayega.`,
             parse_mode: 'HTML',
             reply_markup: {
-              inline_keyboard: [
-                [{ text: `👀 View Request #${reqNo} (Screenshot & Approve)`, callback_data: `adm_viewreq_${orderId}` }],
-                [{ text: `⏳ All Pending Requests (${totalPending})`, callback_data: 'adm_pending' }],
-              ],
+              inline_keyboard: [[{ text: '💬 Any Doubt? / Kuch Puchna Hai?', callback_data: 'any_doubt' }]],
             },
           });
 
+          // Admin ko seedha photo + details + Approve/Reject card bhejna (taaki 1 tap me approve hoke delete ho jaye)
+          await sendOrderReviewToAdmin(orderData);
           return res.status(200).send('OK');
         }
 
         await tg('sendMessage', {
           chat_id: chatId,
-          text: 'Please payment ka <b>Screenshot</b> aur <b>UTR Number</b> dono bhejein.',
+          text: 'Please payment ka <b>Screenshot</b> aur <b>12-digit UTR Number</b> dono bhejein.',
           parse_mode: 'HTML',
         });
         return res.status(200).send('OK');
       }
 
-      // --- AI AUTO-REPLY + SMART BACKUP ---
+      // --- POWERFUL AI AUTO-REPLY + BUY & DOUBT BUTTONS AFTER EVERY REPLY ---
       if (text) {
         const aiEnabled = await db('settings/aiEnabled');
         if (aiEnabled === false) {
@@ -1427,7 +1518,16 @@ module.exports = async (req, res) => {
         }
         const [products, qas] = await Promise.all([db('products'), db('qas')]);
         const reply = await getSmartReply(text, products, qas);
-        await tg('sendMessage', { chat_id: chatId, text: reply });
+        await tg('sendMessage', {
+          chat_id: chatId,
+          text: reply,
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🛒 Buy Now / Apps Dekhein', callback_data: 'list_products' }],
+              [{ text: '💬 Aur Koi Doubt Hai?', callback_data: 'any_doubt' }],
+            ],
+          },
+        });
       }
     }
   } catch (err) {
